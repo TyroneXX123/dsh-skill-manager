@@ -65,3 +65,39 @@ test('rejects unsafe paths before writing any skill files', async (t) => {
   await assert.rejects(store.install(id, snapshot()), { code: 'name-conflict' });
   await assert.rejects(readFile(join(outside, 'SKILL.md')), { code: 'ENOENT' });
 });
+
+test('applies one confirmed update and rejects an outdated confirmation', async (t) => {
+  const { root, store } = await fixture(t);
+  await store.install(id, snapshot());
+  const results = await Promise.allSettled([
+    store.install(id, snapshot('v2'), { overwriteHash: 'v1' }),
+    store.install(id, snapshot('v3'), { overwriteHash: 'v1' }),
+  ]);
+  assert.equal(results[0]?.status, 'fulfilled');
+  assert.equal(results[1]?.status, 'rejected');
+  assert.equal(await readFile(join(root, 'sample/references/data.txt'), 'utf8'), 'v2');
+});
+
+test('a staging write failure keeps the previous installation and marker', async (t) => {
+  const { root, store } = await fixture(t);
+  const before = await store.install(id, snapshot());
+  const broken = snapshot('v2');
+  broken.files.push({ path: 'x'.repeat(300), contents: 'cannot be written as this filename' });
+  await assert.rejects(store.install(id, broken, { overwriteHash: 'v1' }), { code: 'write-failed' });
+  assert.deepEqual(await store.list(), [before]);
+  assert.equal(await readFile(join(root, 'sample/references/data.txt'), 'utf8'), 'v1');
+});
+
+test('uninstalls only the confirmed managed version', async (t) => {
+  const { root, store } = await fixture(t);
+  await store.install(id, snapshot());
+  const manual = join(root, 'manual');
+  await mkdir(manual);
+  await writeFile(join(manual, 'SKILL.md'), 'kept');
+  await assert.rejects(store.uninstall(id, 'stale'), { code: 'install-changed' });
+  await store.uninstall(id, 'v1');
+  assert.deepEqual(await store.list(), []);
+  await assert.rejects(readFile(join(root, 'sample/SKILL.md')), { code: 'ENOENT' });
+  assert.equal(await readFile(join(manual, 'SKILL.md'), 'utf8'), 'kept');
+  await assert.rejects(store.uninstall('example/tools/manual', 'v1'), { code: 'not-installed' });
+});
