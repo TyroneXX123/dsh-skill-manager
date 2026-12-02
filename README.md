@@ -25,6 +25,8 @@ npm run typecheck
 npm test
 ```
 
+实测环境、端到端结果和演示流程见[验收记录](docs/verification.md)。
+
 ## 接口验证
 
 在 PowerShell 中运行以下只读探针。它验证 Skills.sh 能返回关键词搜索结果，并能下载技能文件快照。
