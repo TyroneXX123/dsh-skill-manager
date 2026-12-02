@@ -2,7 +2,26 @@
 
 在 DeepSeek Harness（DSH）的 WebUI 设置中搜索并管理 Skills.sh 技能。
 
-当前阶段为项目启动与接口验证。实现顺序、边界和验收条件见[实施规划](docs/implementation-plan.md)。
+当前版本提供 WebUI 设置中的技能搜索和简介预览。实现顺序、边界和验收条件见[实施规划](docs/implementation-plan.md)。
+
+## 安装
+
+在 DSH `0.2.2-rc.5` 环境中执行以下命令，随后启动或重启 `dsh web`，在 **设置 → 技能管理** 搜索技能。
+
+```shell
+dsh plugin --profile web add github:TyroneXX123/dsh-skill-manager
+```
+
+## 开发
+
+使用 Node.js 24 和 npm。GitHub 安装读取已构建的插件产物。修改源码后运行构建并提交更新后的 `dist/`。
+
+```shell
+npm ci
+npm run build
+npm run typecheck
+npm test
+```
 
 ## 接口验证
 
