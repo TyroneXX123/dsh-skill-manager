@@ -1,0 +1,100 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import type { CatalogSkill } from './catalog.ts';
+
+const slot = 'settings.section';
+interface ClientContext {
+  slots: {
+    inject(name: typeof slot, register: () => unknown): void;
+    register(options: { name: typeof slot; id: string; order: number; label: string }, render: typeof SkillSearch): unknown;
+  };
+}
+type Search = { phase: 'idle' | 'loading' | 'error' } | { phase: 'results'; skills: CatalogSkill[] };
+
+export const inject = ['slots'];
+
+export function apply(ctx: ClientContext): void {
+  ctx.slots.inject(slot, () => ctx.slots.register({
+    name: slot,
+    id: 'dsh-skill-manager',
+    order: 80,
+    label: '技能管理',
+  }, SkillSearch));
+}
+
+function SkillSearch() {
+  const [query, setQuery] = useState('');
+  const [search, setSearch] = useState<Search>({ phase: 'idle' });
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const term = query.trim();
+    if (term.length < 2) return;
+    active.current?.abort();
+    const request = new AbortController();
+    active.current = request;
+    setSearch({ phase: 'loading' });
+    try {
+      const url = new URL('api/dsh-skill-manager/search', document.baseURI);
+      url.searchParams.set('q', term);
+      const response = await fetch(url, { signal: request.signal });
+      if (!response.ok) throw new Error('Search unavailable');
+      const { skills } = await response.json() as { skills: CatalogSkill[] };
+      if (active.current === request) setSearch({ phase: 'results', skills });
+    } catch {
+      if (!request.signal.aborted && active.current === request) setSearch({ phase: 'error' });
+    }
+  }
+
+  return (
+    <section className="dsh-skill-market">
+      <style>{styles}</style>
+      <h2>技能管理</h2>
+      <form onSubmit={submit}>
+        <label htmlFor="dsh-skill-query">搜索 Skills.sh</label>
+        <div className="dsh-skill-search-row">
+          <input id="dsh-skill-query" type="search" value={query} maxLength={150}
+            placeholder="输入关键词" onChange={(event) => setQuery(event.currentTarget.value)} />
+          <button type="submit" disabled={query.trim().length < 2}>搜索</button>
+        </div>
+      </form>
+      <div aria-live="polite" aria-busy={search.phase === 'loading'}>
+        {search.phase === 'loading' && <p>正在搜索…</p>}
+        {search.phase === 'error' && <p role="alert">暂时无法连接 Skills.sh，请重试。</p>}
+        {search.phase === 'results' && (
+          search.skills.length === 0 ? <p>没有找到匹配的技能。</p> : (
+            <ul className="dsh-skill-results">
+              {search.skills.map((skill) => (
+                <li key={skill.id}>
+                  <h3><a href={skill.url} target="_blank" rel="noreferrer">{skill.name}</a></h3>
+                  <p>{skill.description ?? '暂无简介'}</p>
+                  <small>{skill.source} · {skill.installs.toLocaleString()} 次安装</small>
+                </li>
+              ))}
+            </ul>
+          )
+        )}
+      </div>
+    </section>
+  );
+}
+
+const styles = `
+  .dsh-skill-market { padding: 20px; max-width: 52rem; }
+  .dsh-skill-market h2 { font-size: 1.35rem; margin: 0 0 1.1rem; }
+  .dsh-skill-market form { display: grid; gap: .5rem; }
+  .dsh-skill-search-row { display: flex; gap: .6rem; }
+  .dsh-skill-search-row input { flex: 1; min-width: 0; }
+  .dsh-skill-search-row :is(input, button) {
+    font: inherit; color: inherit; background: transparent; border: 1px solid currentColor;
+    border-radius: .5rem; padding: .55rem .75rem;
+  }
+  .dsh-skill-search-row button { cursor: pointer; }
+  .dsh-skill-search-row button:disabled { cursor: default; opacity: .45; }
+  .dsh-skill-results { list-style: none; margin: 1rem 0 0; padding: 0; }
+  .dsh-skill-results li { border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent); padding: .8rem 0; }
+  .dsh-skill-results h3 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }
+  .dsh-skill-results p { margin: .35rem 0; overflow-wrap: anywhere; }
+  .dsh-skill-results small { opacity: .75; }
+`;
