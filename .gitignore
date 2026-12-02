@@ -1,0 +1,8 @@
+/.dev/
+/.agents/skills/
+/skills-lock.json
+/node_modules/
+/coverage/
+*.tsbuildinfo
+.env
+.env.local
