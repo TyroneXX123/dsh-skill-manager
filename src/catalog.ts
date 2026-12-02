@@ -62,7 +62,7 @@ export class SkillsCatalog {
       try {
         const snapshot = await this.snapshot(skill.id, signal);
         const definition = snapshot.files.find((file) => file.path === 'SKILL.md');
-        description = readDescription(definition?.contents);
+        description = readDefinition(definition?.contents)?.description ?? null;
       } catch {
         signal?.throwIfAborted();
       }
@@ -133,13 +133,16 @@ function validId(value: unknown): value is string {
   return (parts.length === 2 || parts.length === 3) && parts.every((part) => keyPart.test(part));
 }
 
-function readDescription(contents?: string): string | null {
+export function readDefinition(contents?: string): { name: string | null; description: string | null } | null {
   const header = contents?.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/)?.[1];
   if (!header) return null;
   try {
     const data: unknown = parse(header, { maxAliasCount: 0 });
-    if (object(data) && typeof data.description === 'string') {
-      return data.description.trim() || null;
+    if (object(data)) {
+      return {
+        name: typeof data.name === 'string' ? data.name.trim() || null : null,
+        description: typeof data.description === 'string' ? data.description.trim() || null : null,
+      };
     }
   } catch {
     return null;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { CatalogSkill } from './catalog.ts';
+import type { ManagedSkill } from './store.ts';
 
 const slot = 'settings.section';
 interface ClientContext {
@@ -24,8 +25,32 @@ export function apply(ctx: ClientContext): void {
 function SkillSearch() {
   const [query, setQuery] = useState('');
   const [search, setSearch] = useState<Search>({ phase: 'idle' });
+  const [installed, setInstalled] = useState<ManagedSkill[] | null>(null);
+  const [installedReadError, setInstalledReadError] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), []);
+
+  async function refreshInstalled(signal?: AbortSignal) {
+    setInstalledReadError(false);
+    try {
+      const response = await fetch(endpoint('managed'), { signal });
+      if (!response.ok) throw new Error('Installed skills unavailable');
+      const { skills } = await response.json() as { skills: ManagedSkill[] };
+      setInstalled(skills);
+    } catch {
+      if (!signal?.aborted) setInstalledReadError(true);
+    }
+  }
+
+  useEffect(() => {
+    const initial = new AbortController();
+    void refreshInstalled(initial.signal);
+    return () => {
+      active.current?.abort();
+      initial.abort();
+    };
+  }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -36,7 +61,7 @@ function SkillSearch() {
     active.current = request;
     setSearch({ phase: 'loading' });
     try {
-      const url = new URL('api/dsh-skill-manager/search', document.baseURI);
+      const url = endpoint('search');
       url.searchParams.set('q', term);
       const response = await fetch(url, { signal: request.signal });
       if (!response.ok) throw new Error('Search unavailable');
@@ -44,6 +69,38 @@ function SkillSearch() {
       if (active.current === request) setSearch({ phase: 'results', skills });
     } catch {
       if (!request.signal.aborted && active.current === request) setSearch({ phase: 'error' });
+    }
+  }
+
+  async function install(skill: CatalogSkill) {
+    if (busy !== null) return;
+    setBusy(skill.id);
+    setNotice(null);
+    const request = (overwriteHash?: string) => fetch(endpoint('install'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: skill.id, overwriteHash }),
+    });
+    try {
+      let response = await request();
+      if (response.status === 409) {
+        const payload = await response.clone().json() as { error?: string; installed?: ManagedSkill };
+        if (payload.error === 'already-installed' && payload.installed) {
+          if (!window.confirm(`「${skill.name}」已安装。要用 Skills.sh 的快照覆盖本机文件吗？`)) return;
+          response = await request(payload.installed.hash);
+        }
+      }
+      const payload = await response.json() as { error?: string; installed?: ManagedSkill };
+      if (!response.ok) {
+        setNotice({ text: installError(payload.error), error: true });
+        return;
+      }
+      setNotice({ text: `已安装「${payload.installed?.name ?? skill.name}」。` });
+      await refreshInstalled();
+    } catch {
+      setNotice({ text: '安装请求失败，请重试。', error: true });
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -59,6 +116,7 @@ function SkillSearch() {
           <button type="submit" disabled={query.trim().length < 2}>搜索</button>
         </div>
       </form>
+      {notice && <p role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
       <div aria-live="polite" aria-busy={search.phase === 'loading'}>
         {search.phase === 'loading' && <p>正在搜索…</p>}
         {search.phase === 'error' && <p role="alert">暂时无法连接 Skills.sh，请重试。</p>}
@@ -70,14 +128,38 @@ function SkillSearch() {
                   <h3><a href={skill.url} target="_blank" rel="noreferrer">{skill.name}</a></h3>
                   <p>{skill.description ?? '暂无简介'}</p>
                   <small>{skill.source} · {skill.installs.toLocaleString()} 次安装</small>
+                  <button className="dsh-skill-action" type="button" disabled={busy !== null} onClick={() => void install(skill)}>
+                    {busy === skill.id ? '正在安装…' : installed?.some((item) => item.id === skill.id) ? '重新安装' : '安装'}
+                  </button>
                 </li>
               ))}
             </ul>
           )
         )}
       </div>
+      <section className="dsh-skill-local" aria-label="已安装的技能" aria-busy={installed === null && !installedReadError}>
+        <h3>已安装</h3>
+        {installedReadError ? <p role="alert">读取已安装技能失败。 <button type="button" onClick={() => void refreshInstalled()}>重试</button></p>
+          : installed === null ? <p>正在读取…</p>
+          : installed.length === 0 ? <p>还没有通过本插件安装的技能。</p>
+          : <ul className="dsh-skill-results">{installed.map((skill) => (
+            <li key={skill.id}><strong>{skill.name}</strong><p>{skill.description ?? '暂无简介'}</p><small>{skill.id}</small></li>
+          ))}</ul>}
+      </section>
     </section>
   );
+}
+
+function endpoint(path: string): URL {
+  return new URL(`api/dsh-skill-manager/${path}`, document.baseURI);
+}
+
+function installError(code?: string): string {
+  if (code === 'name-conflict') return '本机已有同名技能，安装已取消。';
+  if (code === 'source-unavailable') return 'Skills.sh 找不到该技能的可用快照。';
+  if (code === 'unsafe-path' || code === 'invalid-skill') return '技能快照不符合 DSH 安装要求。';
+  if (code === 'install-changed') return '本机安装状态已变化，请重新确认。';
+  return '安装失败，请重试。';
 }
 
 const styles = `
@@ -86,12 +168,14 @@ const styles = `
   .dsh-skill-market form { display: grid; gap: .5rem; }
   .dsh-skill-search-row { display: flex; gap: .6rem; }
   .dsh-skill-search-row input { flex: 1; min-width: 0; }
-  .dsh-skill-search-row :is(input, button) {
+  .dsh-skill-search-row :is(input, button), .dsh-skill-action {
     font: inherit; color: inherit; background: transparent; border: 1px solid currentColor;
     border-radius: .5rem; padding: .55rem .75rem;
   }
-  .dsh-skill-search-row button { cursor: pointer; }
-  .dsh-skill-search-row button:disabled { cursor: default; opacity: .45; }
+  .dsh-skill-search-row button, .dsh-skill-action { cursor: pointer; }
+  .dsh-skill-search-row button:disabled, .dsh-skill-action:disabled { cursor: default; opacity: .45; }
+  .dsh-skill-action { margin-left: .8rem; }
+  .dsh-skill-local { margin-top: 1.6rem; }
   .dsh-skill-results { list-style: none; margin: 1rem 0 0; padding: 0; }
   .dsh-skill-results li { border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent); padding: .8rem 0; }
   .dsh-skill-results h3 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }

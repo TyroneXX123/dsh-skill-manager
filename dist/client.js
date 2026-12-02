@@ -42,8 +42,30 @@ function apply(ctx) {
 function SkillSearch() {
   const [query, setQuery] = (0, import_react.useState)("");
   const [search, setSearch] = (0, import_react.useState)({ phase: "idle" });
+  const [installed, setInstalled] = (0, import_react.useState)(null);
+  const [installedReadError, setInstalledReadError] = (0, import_react.useState)(false);
+  const [busy, setBusy] = (0, import_react.useState)(null);
+  const [notice, setNotice] = (0, import_react.useState)(null);
   const active = (0, import_react.useRef)(null);
-  (0, import_react.useEffect)(() => () => active.current?.abort(), []);
+  async function refreshInstalled(signal) {
+    setInstalledReadError(false);
+    try {
+      const response = await fetch(endpoint("managed"), { signal });
+      if (!response.ok) throw new Error("Installed skills unavailable");
+      const { skills } = await response.json();
+      setInstalled(skills);
+    } catch {
+      if (!signal?.aborted) setInstalledReadError(true);
+    }
+  }
+  (0, import_react.useEffect)(() => {
+    const initial = new AbortController();
+    void refreshInstalled(initial.signal);
+    return () => {
+      active.current?.abort();
+      initial.abort();
+    };
+  }, []);
   async function submit(event) {
     event.preventDefault();
     const term = query.trim();
@@ -53,7 +75,7 @@ function SkillSearch() {
     active.current = request;
     setSearch({ phase: "loading" });
     try {
-      const url = new URL("api/dsh-skill-manager/search", document.baseURI);
+      const url = endpoint("search");
       url.searchParams.set("q", term);
       const response = await fetch(url, { signal: request.signal });
       if (!response.ok) throw new Error("Search unavailable");
@@ -61,6 +83,37 @@ function SkillSearch() {
       if (active.current === request) setSearch({ phase: "results", skills });
     } catch {
       if (!request.signal.aborted && active.current === request) setSearch({ phase: "error" });
+    }
+  }
+  async function install(skill) {
+    if (busy !== null) return;
+    setBusy(skill.id);
+    setNotice(null);
+    const request = (overwriteHash) => fetch(endpoint("install"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: skill.id, overwriteHash })
+    });
+    try {
+      let response = await request();
+      if (response.status === 409) {
+        const payload2 = await response.clone().json();
+        if (payload2.error === "already-installed" && payload2.installed) {
+          if (!window.confirm(`\u300C${skill.name}\u300D\u5DF2\u5B89\u88C5\u3002\u8981\u7528 Skills.sh \u7684\u5FEB\u7167\u8986\u76D6\u672C\u673A\u6587\u4EF6\u5417\uFF1F`)) return;
+          response = await request(payload2.installed.hash);
+        }
+      }
+      const payload = await response.json();
+      if (!response.ok) {
+        setNotice({ text: installError(payload.error), error: true });
+        return;
+      }
+      setNotice({ text: `\u5DF2\u5B89\u88C5\u300C${payload.installed?.name ?? skill.name}\u300D\u3002` });
+      await refreshInstalled();
+    } catch {
+      setNotice({ text: "\u5B89\u88C5\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002", error: true });
+    } finally {
+      setBusy(null);
     }
   }
   return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-skill-market", children: [
@@ -83,6 +136,7 @@ function SkillSearch() {
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "submit", disabled: query.trim().length < 2, children: "\u641C\u7D22" })
       ] })
     ] }),
+    notice && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: notice.error ? "alert" : "status", children: notice.text }),
     /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { "aria-live": "polite", "aria-busy": search.phase === "loading", children: [
       search.phase === "loading" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: "\u6B63\u5728\u641C\u7D22\u2026" }),
       search.phase === "error" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: "alert", children: "\u6682\u65F6\u65E0\u6CD5\u8FDE\u63A5 Skills.sh\uFF0C\u8BF7\u91CD\u8BD5\u3002" }),
@@ -94,10 +148,32 @@ function SkillSearch() {
           " \xB7 ",
           skill.installs.toLocaleString(),
           " \u6B21\u5B89\u88C5"
-        ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "dsh-skill-action", type: "button", disabled: busy !== null, onClick: () => void install(skill), children: busy === skill.id ? "\u6B63\u5728\u5B89\u88C5\u2026" : installed?.some((item) => item.id === skill.id) ? "\u91CD\u65B0\u5B89\u88C5" : "\u5B89\u88C5" })
       ] }, skill.id)) }))
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-skill-local", "aria-label": "\u5DF2\u5B89\u88C5\u7684\u6280\u80FD", "aria-busy": installed === null && !installedReadError, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: "\u5DF2\u5B89\u88C5" }),
+      installedReadError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { role: "alert", children: [
+        "\u8BFB\u53D6\u5DF2\u5B89\u88C5\u6280\u80FD\u5931\u8D25\u3002 ",
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", onClick: () => void refreshInstalled(), children: "\u91CD\u8BD5" })
+      ] }) : installed === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: "\u6B63\u5728\u8BFB\u53D6\u2026" }) : installed.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: "\u8FD8\u6CA1\u6709\u901A\u8FC7\u672C\u63D2\u4EF6\u5B89\u88C5\u7684\u6280\u80FD\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", { className: "dsh-skill-results", children: installed.map((skill) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: skill.name }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: skill.description ?? "\u6682\u65E0\u7B80\u4ECB" }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("small", { children: skill.id })
+      ] }, skill.id)) })
     ] })
   ] });
+}
+function endpoint(path) {
+  return new URL(`api/dsh-skill-manager/${path}`, document.baseURI);
+}
+function installError(code) {
+  if (code === "name-conflict") return "\u672C\u673A\u5DF2\u6709\u540C\u540D\u6280\u80FD\uFF0C\u5B89\u88C5\u5DF2\u53D6\u6D88\u3002";
+  if (code === "source-unavailable") return "Skills.sh \u627E\u4E0D\u5230\u8BE5\u6280\u80FD\u7684\u53EF\u7528\u5FEB\u7167\u3002";
+  if (code === "unsafe-path" || code === "invalid-skill") return "\u6280\u80FD\u5FEB\u7167\u4E0D\u7B26\u5408 DSH \u5B89\u88C5\u8981\u6C42\u3002";
+  if (code === "install-changed") return "\u672C\u673A\u5B89\u88C5\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u3002";
+  return "\u5B89\u88C5\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002";
 }
 var styles = `
   .dsh-skill-market { padding: 20px; max-width: 52rem; }
@@ -105,12 +181,14 @@ var styles = `
   .dsh-skill-market form { display: grid; gap: .5rem; }
   .dsh-skill-search-row { display: flex; gap: .6rem; }
   .dsh-skill-search-row input { flex: 1; min-width: 0; }
-  .dsh-skill-search-row :is(input, button) {
+  .dsh-skill-search-row :is(input, button), .dsh-skill-action {
     font: inherit; color: inherit; background: transparent; border: 1px solid currentColor;
     border-radius: .5rem; padding: .55rem .75rem;
   }
-  .dsh-skill-search-row button { cursor: pointer; }
-  .dsh-skill-search-row button:disabled { cursor: default; opacity: .45; }
+  .dsh-skill-search-row button, .dsh-skill-action { cursor: pointer; }
+  .dsh-skill-search-row button:disabled, .dsh-skill-action:disabled { cursor: default; opacity: .45; }
+  .dsh-skill-action { margin-left: .8rem; }
+  .dsh-skill-local { margin-top: 1.6rem; }
   .dsh-skill-results { list-style: none; margin: 1rem 0 0; padding: 0; }
   .dsh-skill-results li { border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent); padding: .8rem 0; }
   .dsh-skill-results h3 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }

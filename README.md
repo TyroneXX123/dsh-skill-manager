@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness（DSH）的 WebUI 设置中搜索并管理 Skills.sh 技能。
 
-当前版本提供 WebUI 设置中的技能搜索和简介预览。实现顺序、边界和验收条件见[实施规划](docs/implementation-plan.md)。
+当前版本可以在 WebUI 设置中搜索、预览和安装 Skills.sh 技能，并查看由插件管理的本机技能。实现顺序、边界和验收条件见[实施规划](docs/implementation-plan.md)。
 
 ## 安装
 

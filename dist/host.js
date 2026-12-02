@@ -1,3 +1,7 @@
+// src/host.ts
+import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
+import { join as join2 } from "node:path";
+
 // src/catalog.ts
 import { parse } from "yaml";
 var origin = "https://www.skills.sh";
@@ -36,7 +40,7 @@ var SkillsCatalog = class {
       try {
         const snapshot = await this.snapshot(skill.id, signal);
         const definition = snapshot.files.find((file) => file.path === "SKILL.md");
-        description = readDescription(definition?.contents);
+        description = readDefinition(definition?.contents)?.description ?? null;
       } catch {
         signal?.throwIfAborted();
       }
@@ -101,13 +105,16 @@ function validId(value) {
   const parts = value.split("/");
   return (parts.length === 2 || parts.length === 3) && parts.every((part) => keyPart.test(part));
 }
-function readDescription(contents) {
+function readDefinition(contents) {
   const header = contents?.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/)?.[1];
   if (!header) return null;
   try {
     const data = parse(header, { maxAliasCount: 0 });
-    if (object(data) && typeof data.description === "string") {
-      return data.description.trim() || null;
+    if (object(data)) {
+      return {
+        name: typeof data.name === "string" ? data.name.trim() || null : null,
+        description: typeof data.description === "string" ? data.description.trim() || null : null
+      };
     }
   } catch {
     return null;
@@ -115,29 +122,227 @@ function readDescription(contents) {
   return null;
 }
 
+// src/store.ts
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+var marker = ".dsh-skill-manager.json";
+var skillName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+var invalidSegment = /[<>:"|?*\\\x00-\x1f]|[. ]$/;
+var reservedDevice = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
+var StoreError = class extends Error {
+  code;
+  installed;
+  constructor(code, installed) {
+    super(code);
+    this.code = code;
+    this.installed = installed;
+  }
+};
+var SkillStore = class {
+  directory;
+  writes = Promise.resolve();
+  constructor(directory) {
+    this.directory = resolve(directory);
+  }
+  async list() {
+    const root = await this.root();
+    return root ? this.listAt(root) : [];
+  }
+  install(id, snapshot, options = {}) {
+    return this.write(async () => {
+      const files = checkedFiles(snapshot);
+      const definition = readDefinition(files.find((file) => file.path === "SKILL.md")?.contents);
+      const name = definition?.name;
+      if (!name || name.length > 64 || !skillName.test(name) || reservedDevice.test(name) || !definition.description) {
+        throw new StoreError("invalid-skill");
+      }
+      const root = await this.root(true);
+      if (root === null) throw new StoreError("write-failed");
+      const target = join(root, name);
+      const installed = (await this.listAt(root)).find((skill) => skill.id === id);
+      if (installed && installed.name !== name) throw new StoreError("name-conflict");
+      if (await status(target) && !installed) throw new StoreError("name-conflict");
+      if (options.overwriteHash === void 0 && installed) throw new StoreError("already-installed", installed);
+      if (options.overwriteHash !== void 0 && options.overwriteHash !== installed?.hash) {
+        throw new StoreError("install-changed");
+      }
+      const record = { id, name, description: definition.description, hash: snapshot.hash };
+      await this.replace(root, target, installed, files, record);
+      return record;
+    });
+  }
+  write(operation) {
+    const result = this.writes.then(operation);
+    this.writes = result.then(() => {
+    }, () => {
+    });
+    return result;
+  }
+  async root(create = false) {
+    if (create && !await status(this.directory)) await makeDirectory(this.directory);
+    const entry = await status(this.directory);
+    if (!entry) return null;
+    if (!entry.isDirectory() || entry.isSymbolicLink()) throw new StoreError("unsafe-path");
+    return realpath(this.directory);
+  }
+  async listAt(root) {
+    const skills = await Promise.all((await readdir(root, { withFileTypes: true })).filter((entry) => entry.isDirectory() && skillName.test(entry.name)).map((entry) => readRecord(join(root, entry.name), entry.name)));
+    return skills.filter((value) => value !== null).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  async replace(root, target, installed, files, record) {
+    const scratch = join(root, ".system");
+    await makeDirectory(scratch);
+    const scratchEntry = await lstat(scratch);
+    if (!scratchEntry.isDirectory() || scratchEntry.isSymbolicLink()) throw new StoreError("unsafe-path");
+    const transaction = await mkdtemp(join(scratch, "dsh-skill-manager-"));
+    const staged = join(transaction, "new");
+    const previous = join(transaction, "previous");
+    let backup = false;
+    try {
+      await mkdir(staged);
+      for (const file of files) {
+        const destination = join(staged, ...file.path.split("/"));
+        await mkdir(dirname(destination), { recursive: true });
+        await writeFile(destination, file.contents, { flag: "wx" });
+      }
+      await writeFile(join(staged, marker), JSON.stringify(record), { flag: "wx" });
+      if (installed) {
+        const prior = await readRecord(target, record.name);
+        if (prior?.id !== installed.id || prior.hash !== installed.hash) throw new StoreError("install-changed");
+        await rename(target, previous);
+        backup = true;
+      } else if (await status(target)) {
+        throw new StoreError("name-conflict");
+      }
+      await rename(staged, target);
+      backup = false;
+    } catch (error) {
+      if (backup) {
+        try {
+          await rename(previous, target);
+          backup = false;
+        } catch {
+        }
+      }
+      if (error instanceof StoreError) throw error;
+      throw new StoreError("write-failed");
+    } finally {
+      if (!backup) await rm(transaction, { recursive: true, force: true }).catch(() => {
+      });
+    }
+  }
+};
+function checkedFiles(snapshot) {
+  const entries = /* @__PURE__ */ new Map();
+  if (!snapshot.hash || !snapshot.files.some((file) => file.path === "SKILL.md")) {
+    throw new StoreError("invalid-skill");
+  }
+  for (const { path } of snapshot.files) {
+    const parts = path.split("/");
+    if (parts.some((part) => !part || invalidSegment.test(part) || reservedDevice.test(part)) || parts[0]?.toLowerCase() === marker) {
+      throw new StoreError("unsafe-path");
+    }
+    for (let end = 1; end <= parts.length; end++) {
+      const name = parts.slice(0, end).join("/");
+      const key = name.toLowerCase();
+      const file = end === parts.length;
+      const entry = entries.get(key);
+      if (entry && (file || entry.file || entry.path !== name)) throw new StoreError("unsafe-path");
+      entries.set(key, { path: name, file });
+    }
+  }
+  return snapshot.files;
+}
+async function readRecord(folder, name) {
+  const entry = await status(folder);
+  if (!entry?.isDirectory() || entry.isSymbolicLink()) return null;
+  const metadata = join(folder, marker);
+  const file = await status(metadata);
+  if (!file?.isFile() || file.size > 16384) return null;
+  if (!(await status(join(folder, "SKILL.md")))?.isFile()) return null;
+  try {
+    const data = JSON.parse(await readFile(metadata, "utf8"));
+    if (data?.name !== name || typeof data.id !== "string" || typeof data.hash !== "string" || typeof data.description !== "string" && data.description !== null) return null;
+    return { id: data.id, name, hash: data.hash, description: data.description };
+  } catch (error) {
+    if (error instanceof SyntaxError || isNodeError(error, "ENOENT")) return null;
+    throw error;
+  }
+}
+async function status(path) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return null;
+    throw error;
+  }
+}
+async function makeDirectory(path) {
+  try {
+    await mkdir(path);
+  } catch (error) {
+    if (!isNodeError(error, "EEXIST")) throw error;
+  }
+}
+function isNodeError(error, code) {
+  return error instanceof Error && "code" in error && error.code === code;
+}
+
 // src/host.ts
 var inject = ["connection"];
 function apply(ctx) {
   const catalog = new SkillsCatalog();
-  ctx.effect(() => ctx.connection.fetch.register({
-    path: "/api/dsh-skill-manager/search",
-    methods: ["GET"],
-    requestBody: "buffered",
-    async fetch(request) {
-      const query = new URL(request.url).searchParams.get("q") ?? "";
-      try {
-        return Response.json({ skills: await catalog.search(query, request.signal) }, {
-          headers: { "Cache-Control": "no-store" }
-        });
-      } catch (error) {
-        const invalid = error instanceof CatalogError && error.code === "invalid-query";
-        return Response.json({ error: invalid ? "invalid-query" : "unavailable" }, {
-          status: invalid ? 400 : 502,
-          headers: { "Cache-Control": "no-store" }
-        });
+  const store = new SkillStore(join2(resolveDshHome(), "skills"));
+  const register = (path, method, handle) => {
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: `/api/dsh-skill-manager/${path}`,
+      methods: method === "GET" ? ["GET"] : ["POST"],
+      requestBody: "buffered",
+      async fetch(request) {
+        try {
+          return await handle(request);
+        } catch (error) {
+          return failure(error);
+        }
       }
+    }), `dsh-skill-manager: ${path}`);
+  };
+  register("search", "GET", async (request) => {
+    const query = new URL(request.url).searchParams.get("q") ?? "";
+    return json({ skills: await catalog.search(query, request.signal) });
+  });
+  register("managed", "GET", async () => json({ skills: await store.list() }));
+  register("install", "POST", async (request) => {
+    const input = await request.json().catch(() => null);
+    if (typeof input?.id !== "string" || input.overwriteHash !== void 0 && typeof input.overwriteHash !== "string") {
+      return json({ error: "invalid-id" }, 400);
     }
-  }), "dsh-skill-manager: Skills.sh search");
+    const snapshot = await catalog.snapshot(input.id, request.signal);
+    request.signal.throwIfAborted();
+    const installed = await store.install(input.id, snapshot, { overwriteHash: input.overwriteHash });
+    return json({ installed }, 201);
+  });
+}
+function failure(error) {
+  if (error instanceof CatalogError) {
+    const status2 = { "invalid-query": 400, "invalid-id": 400, unavailable: 502, "source-unavailable": 404 }[error.code];
+    return json({ error: error.code }, status2);
+  }
+  if (error instanceof StoreError) {
+    const status2 = {
+      "unsafe-path": 422,
+      "invalid-skill": 422,
+      "already-installed": 409,
+      "name-conflict": 409,
+      "install-changed": 409,
+      "write-failed": 500
+    }[error.code];
+    return json({ error: error.code, installed: error.installed }, status2);
+  }
+  return json({ error: "write-failed" }, 500);
+}
+function json(data, status2 = 200) {
+  return Response.json(data, { status: status2, headers: { "Cache-Control": "no-store" } });
 }
 export {
   apply,
