@@ -145,8 +145,14 @@ var SkillStore = class {
     this.directory = resolve(directory);
   }
   async list() {
+    await this.writes;
     const root = await this.root();
     return root ? this.listAt(root) : [];
+  }
+  async get(id) {
+    const installed = (await this.list()).find((skill) => skill.id === id);
+    if (!installed) throw new StoreError("not-installed");
+    return installed;
   }
   install(id, snapshot, options = {}) {
     return this.write(async () => {
@@ -171,6 +177,26 @@ var SkillStore = class {
       return record;
     });
   }
+  uninstall(id, expectedHash) {
+    return this.write(async () => {
+      const root = await this.root();
+      const installed = root && (await this.listAt(root)).find((skill) => skill.id === id);
+      if (!root || !installed) throw new StoreError("not-installed");
+      if (installed.hash !== expectedHash) throw new StoreError("install-changed");
+      const target = join(root, installed.name);
+      const transaction = await newTransaction(root);
+      try {
+        const current = await readRecord(target, installed.name);
+        if (current?.id !== id || current.hash !== expectedHash) throw new StoreError("install-changed");
+        await rename(target, join(transaction, "removed"));
+      } catch (error) {
+        if (error instanceof StoreError) throw error;
+        throw new StoreError("write-failed");
+      } finally {
+        await cleanTransaction(transaction);
+      }
+    });
+  }
   write(operation) {
     const result = this.writes.then(operation);
     this.writes = result.then(() => {
@@ -190,11 +216,7 @@ var SkillStore = class {
     return skills.filter((value) => value !== null).sort((a, b) => a.name.localeCompare(b.name));
   }
   async replace(root, target, installed, files, record) {
-    const scratch = join(root, ".system");
-    await makeDirectory(scratch);
-    const scratchEntry = await lstat(scratch);
-    if (!scratchEntry.isDirectory() || scratchEntry.isSymbolicLink()) throw new StoreError("unsafe-path");
-    const transaction = await mkdtemp(join(scratch, "dsh-skill-manager-"));
+    const transaction = await newTransaction(root);
     const staged = join(transaction, "new");
     const previous = join(transaction, "previous");
     let backup = false;
@@ -227,11 +249,21 @@ var SkillStore = class {
       if (error instanceof StoreError) throw error;
       throw new StoreError("write-failed");
     } finally {
-      if (!backup) await rm(transaction, { recursive: true, force: true }).catch(() => {
-      });
+      if (!backup) await cleanTransaction(transaction);
     }
   }
 };
+async function newTransaction(root) {
+  const scratch = join(root, ".system");
+  await makeDirectory(scratch);
+  const entry = await lstat(scratch);
+  if (!entry.isDirectory() || entry.isSymbolicLink()) throw new StoreError("unsafe-path");
+  return mkdtemp(join(scratch, "dsh-skill-manager-"));
+}
+async function cleanTransaction(path) {
+  await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {
+  });
+}
 function checkedFiles(snapshot) {
   const entries = /* @__PURE__ */ new Map();
   if (!snapshot.hash || !snapshot.files.some((file) => file.path === "SKILL.md")) {
@@ -322,8 +354,46 @@ function apply(ctx) {
     const installed = await store.install(input.id, snapshot, { overwriteHash: input.overwriteHash });
     return json({ installed }, 201);
   });
+  register("check-update", "GET", async (request) => {
+    const id = new URL(request.url).searchParams.get("id") ?? "";
+    const installed = await store.get(id);
+    const snapshot = await catalog.snapshot(installed.id, request.signal);
+    return json({
+      available: snapshot.hash !== installed.hash,
+      installedHash: installed.hash,
+      snapshotHash: snapshot.hash
+    });
+  });
+  register("update", "POST", async (request) => {
+    const input = await confirmedChange(request);
+    if (typeof input.snapshotHash !== "string" || !input.snapshotHash) {
+      return json({ error: "confirmation-required" }, 400);
+    }
+    const installed = await store.get(input.id);
+    if (installed.hash !== input.installedHash) throw new StoreError("install-changed");
+    const snapshot = await catalog.snapshot(installed.id, request.signal);
+    if (snapshot.hash !== input.snapshotHash) return json({ error: "upstream-changed" }, 409);
+    request.signal.throwIfAborted();
+    if (snapshot.hash === installed.hash) return json({ installed });
+    return json({ installed: await store.install(installed.id, snapshot, { overwriteHash: installed.hash }) });
+  });
+  register("uninstall", "POST", async (request) => {
+    const { id, installedHash } = await confirmedChange(request);
+    await store.uninstall(id, installedHash);
+    return json({ uninstalled: true });
+  });
+}
+var ConfirmationRequired = class extends Error {
+};
+async function confirmedChange(request) {
+  const data = await request.json().catch(() => null);
+  if (typeof data?.id !== "string" || data.confirmed !== true || typeof data.installedHash !== "string" || !data.installedHash) {
+    throw new ConfirmationRequired();
+  }
+  return { id: data.id, installedHash: data.installedHash, snapshotHash: data.snapshotHash };
 }
 function failure(error) {
+  if (error instanceof ConfirmationRequired) return json({ error: "confirmation-required" }, 400);
   if (error instanceof CatalogError) {
     const status2 = { "invalid-query": 400, "invalid-id": 400, unavailable: 502, "source-unavailable": 404 }[error.code];
     return json({ error: error.code }, status2);
@@ -335,6 +405,7 @@ function failure(error) {
       "already-installed": 409,
       "name-conflict": 409,
       "install-changed": 409,
+      "not-installed": 404,
       "write-failed": 500
     }[error.code];
     return json({ error: error.code, installed: error.installed }, status2);

@@ -16,7 +16,7 @@ export interface ManagedSkill {
 
 export class StoreError extends Error {
   readonly code: 'unsafe-path' | 'invalid-skill' | 'already-installed' | 'name-conflict'
-    | 'install-changed' | 'write-failed';
+    | 'install-changed' | 'not-installed' | 'write-failed';
   readonly installed?: ManagedSkill;
 
   constructor(code: StoreError['code'], installed?: ManagedSkill) {
@@ -35,8 +35,15 @@ export class SkillStore {
   }
 
   async list(): Promise<ManagedSkill[]> {
+    await this.writes;
     const root = await this.root();
     return root ? this.listAt(root) : [];
+  }
+
+  async get(id: string): Promise<ManagedSkill> {
+    const installed = (await this.list()).find((skill) => skill.id === id);
+    if (!installed) throw new StoreError('not-installed');
+    return installed;
   }
 
   install(id: string, snapshot: SkillSnapshot, options: { overwriteHash?: string } = {}): Promise<ManagedSkill> {
@@ -65,6 +72,27 @@ export class SkillStore {
     });
   }
 
+  uninstall(id: string, expectedHash: string): Promise<void> {
+    return this.write(async () => {
+      const root = await this.root();
+      const installed = root && (await this.listAt(root)).find((skill) => skill.id === id);
+      if (!root || !installed) throw new StoreError('not-installed');
+      if (installed.hash !== expectedHash) throw new StoreError('install-changed');
+      const target = join(root, installed.name);
+      const transaction = await newTransaction(root);
+      try {
+        const current = await readRecord(target, installed.name);
+        if (current?.id !== id || current.hash !== expectedHash) throw new StoreError('install-changed');
+        await rename(target, join(transaction, 'removed'));
+      } catch (error) {
+        if (error instanceof StoreError) throw error;
+        throw new StoreError('write-failed');
+      } finally {
+        await cleanTransaction(transaction);
+      }
+    });
+  }
+
   private write<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.writes.then(operation);
     this.writes = result.then(() => {}, () => {});
@@ -90,11 +118,7 @@ export class SkillStore {
     root: string, target: string, installed: ManagedSkill | undefined,
     files: SkillSnapshot['files'], record: ManagedSkill,
   ): Promise<void> {
-    const scratch = join(root, '.system');
-    await makeDirectory(scratch);
-    const scratchEntry = await lstat(scratch);
-    if (!scratchEntry.isDirectory() || scratchEntry.isSymbolicLink()) throw new StoreError('unsafe-path');
-    const transaction = await mkdtemp(join(scratch, 'dsh-skill-manager-'));
+    const transaction = await newTransaction(root);
     const staged = join(transaction, 'new');
     const previous = join(transaction, 'previous');
     let backup = false;
@@ -128,9 +152,22 @@ export class SkillStore {
       if (error instanceof StoreError) throw error;
       throw new StoreError('write-failed');
     } finally {
-      if (!backup) await rm(transaction, { recursive: true, force: true }).catch(() => {});
+      if (!backup) await cleanTransaction(transaction);
     }
   }
+}
+
+async function newTransaction(root: string): Promise<string> {
+  const scratch = join(root, '.system');
+  await makeDirectory(scratch);
+  const entry = await lstat(scratch);
+  if (!entry.isDirectory() || entry.isSymbolicLink()) throw new StoreError('unsafe-path');
+  return mkdtemp(join(scratch, 'dsh-skill-manager-'));
+}
+
+async function cleanTransaction(path: string): Promise<void> {
+  // A committed move is visible to DSH even if antivirus temporarily holds the scratch files.
+  await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {});
 }
 
 function checkedFiles(snapshot: SkillSnapshot): SkillSnapshot['files'] {

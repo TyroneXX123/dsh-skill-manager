@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness（DSH）的 WebUI 设置中搜索并管理 Skills.sh 技能。
 
-当前版本可以在 WebUI 设置中搜索、预览和安装 Skills.sh 技能，并查看由插件管理的本机技能。实现顺序、边界和验收条件见[实施规划](docs/implementation-plan.md)。
+在 WebUI 设置中搜索、预览和安装 Skills.sh 技能，并检查、应用更新或卸载由插件管理的本机技能。实现顺序、边界和验收条件见[实施规划](docs/implementation-plan.md)。
 
 ## 安装
 
@@ -11,6 +11,8 @@
 ```shell
 dsh plugin --profile web add github:TyroneXX123/dsh-skill-manager
 ```
+
+插件写入 DSH 用户目录下的 `skills/`。安装后可在 DSH 输入框的 `/` 菜单使用技能。已有会话如果仍显示缓存目录，可以刷新页面或在新会话查找。
 
 ## 开发
 
