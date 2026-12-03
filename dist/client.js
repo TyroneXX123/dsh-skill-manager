@@ -144,6 +144,7 @@ function SkillSearch() {
       }
       if (action === "check-update") {
         const info = await response.json();
+        if (info.installedHash !== skill.hash) await refreshInstalled();
         setChecks((current) => ({ ...current, [skill.id]: info }));
         return;
       }
